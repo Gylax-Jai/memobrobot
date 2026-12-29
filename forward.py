@@ -64,9 +64,17 @@ def parse_posts(page):
     return posts
 
 
-def api(method, **params):
-    data = urllib.parse.urlencode({"chat_id": TARGET, **params}).encode()
-    urllib.request.urlopen(BASE + method, data, timeout=30)
+def api(method, photo=None, **params):
+    params = {"chat_id": TARGET, **params}
+    if photo is None:
+        data, headers = urllib.parse.urlencode(params).encode(), {}
+    else:  # upload the image bytes ourselves (multipart/form-data)
+        b = os.urandom(8).hex()
+        data = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in params.items())
+        data += f'--{b}\r\nContent-Disposition: form-data; name="photo"; filename="p.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
+        data += photo + f"\r\n--{b}--\r\n".encode()
+        headers = {"Content-Type": f"multipart/form-data; boundary={b}"}
+    urllib.request.urlopen(urllib.request.Request(BASE + method, data, headers), timeout=60)
 
 
 def send(method, key=None, value=None, **extra):
@@ -87,14 +95,16 @@ def deliver(i, photo, text):
         body = body[:3900].rsplit("\n", 1)[0] + f'\n\n<a href="https://t.me/{SOURCE}/{i}">Read the full post</a>'
     if photo:
         try:
+            img = urllib.request.urlopen(urllib.request.Request(photo, headers={"User-Agent": "Mozilla/5.0"}), timeout=30).read()
             if len(body) <= 1000:  # photo captions are limited to 1024 characters
-                send("sendPhoto", "caption", body, photo=photo)
+                send("sendPhoto", "caption", body, photo=img)
                 return
-            send("sendPhoto", photo=photo)
+            send("sendPhoto", photo=img)
         except urllib.error.HTTPError as e:
-            if e.code != 400:  # rate limits etc.: stop, retry next run
+            if e.code not in (400, 403, 404):  # rate limits etc.: stop, retry next run
                 raise
-            # photo rejected: fall through and send the text alone
+            print(f"post {i}: photo skipped, HTTP {e.code} {e.fp.read()[:200] if e.fp else ''}")
+            # fall through and send the text alone
     send("sendMessage", "text", body, disable_web_page_preview="true")
 
 

@@ -1,0 +1,22 @@
+name: forward
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: forward
+jobs:
+  forward:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 forward.py
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      - if: always()
+        run: |
+          git config user.name forward-bot
+          git config user.email forward-bot@users.noreply.github.com
+          git add last_id.txt
+          git diff --cached --quiet || (git commit -m "Update last post" && git push)

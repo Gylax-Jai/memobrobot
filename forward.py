@@ -1,4 +1,5 @@
-import html, os, pathlib, re, urllib.error, urllib.parse, urllib.request
+import html, json, os, pathlib, re, time, urllib.error, urllib.parse, urllib.request
+from datetime import datetime
 from html.parser import HTMLParser
 
 SOURCE, TARGET = "modernwarships", "@Gylax_Army"
@@ -58,21 +59,23 @@ def parse_posts(page):
         m = re.search(rf'data-post="{SOURCE}/(\d+)"', chunk)
         if not m:
             continue
-        photo = re.search(r"tgme_widget_message_(?:photo_wrap|video_thumb)[^>]*?background-image:url\('([^']+)'\)", chunk)
+        photos = re.findall(r"tgme_widget_message_(?:photo_wrap|video_thumb)[^>]*?background-image:url\('([^']+)'\)", chunk)
         text = re.search(r'<div class="tgme_widget_message_text[^>]*>(.*?)</div>', chunk, re.S)
-        posts[int(m.group(1))] = (photo.group(1) if photo else None, to_html(text.group(1)) if text else "")
+        when = re.search(r'<time datetime="([^"]+)"', chunk)
+        posts[int(m.group(1))] = (photos, to_html(text.group(1)) if text else "", datetime.fromisoformat(when.group(1)).timestamp() if when else 0)
     return posts
 
 
-def api(method, photo=None, **params):
+def api(method, files=None, **params):
     params = {"chat_id": TARGET, **params}
-    if photo is None:
+    if not files:
         data, headers = urllib.parse.urlencode(params).encode(), {}
-    else:  # upload the image bytes ourselves (multipart/form-data)
+    else:  # upload the images ourselves (multipart/form-data)
         b = os.urandom(8).hex()
         data = b"".join(f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in params.items())
-        data += f'--{b}\r\nContent-Disposition: form-data; name="photo"; filename="p.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode()
-        data += photo + f"\r\n--{b}--\r\n".encode()
+        for k, v in files.items():
+            data += f'--{b}\r\nContent-Disposition: form-data; name="{k}"; filename="{k}.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode() + v + b"\r\n"
+        data += f"--{b}--\r\n".encode()
         headers = {"Content-Type": f"multipart/form-data; boundary={b}"}
     urllib.request.urlopen(urllib.request.Request(BASE + method, data, headers), timeout=60)
 
@@ -88,22 +91,50 @@ def send(method, key=None, value=None, **extra):
         api(method, **dict(params, **{key: plain(value)}))
 
 
-def deliver(i, photo, text):
+def send_photos(imgs, caption):
+    for n in range(0, len(imgs), 10):  # Telegram albums hold at most 10 photos
+        chunk, cap = imgs[n:n + 10], caption if n == 0 else None
+        if len(chunk) == 1:
+            send("sendPhoto", *(("caption", cap) if cap else ()), files={"photo": chunk[0]})
+            continue
+
+        def album(c, mode):
+            media = [{"type": "photo", "media": f"attach://p{k}"} for k in range(len(chunk))]
+            if c:
+                media[0].update(caption=c, **({"parse_mode": mode} if mode else {}))
+            api("sendMediaGroup", files={f"p{k}": b for k, b in enumerate(chunk)}, media=json.dumps(media))
+
+        try:
+            album(cap, "HTML")
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or not cap:
+                raise
+            album(plain(cap), None)
+
+
+def deliver(i, photos, text):
     link = f'<a href="https://t.me/{SOURCE}/{i}">Source</a>'
     body = f"{text}\n\n{link}" if text else link
     if len(body) > 4000:  # Telegram message limit
         body = body[:3900].rsplit("\n", 1)[0] + f'\n\n<a href="https://t.me/{SOURCE}/{i}">Read the full post</a>'
-    if photo:
+    imgs = []
+    for url in photos:
         try:
-            img = urllib.request.urlopen(urllib.request.Request(photo, headers={"User-Agent": "Mozilla/5.0"}), timeout=30).read()
-            if len(body) <= 1000:  # photo captions are limited to 1024 characters
-                send("sendPhoto", "caption", body, photo=img)
-                return
-            send("sendPhoto", photo=img)
+            imgs.append(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=30).read())
         except urllib.error.HTTPError as e:
-            if e.code not in (400, 403, 404):  # rate limits etc.: stop, retry next run
+            if e.code not in (403, 404):  # rate limits etc.: stop, retry next run
                 raise
-            print(f"post {i}: photo skipped, HTTP {e.code} {e.fp.read()[:200] if e.fp else ''}")
+            print(f"post {i}: picture skipped, HTTP {e.code}")
+    if imgs:
+        try:
+            if len(body) <= 1000:  # photo captions are limited to 1024 characters
+                send_photos(imgs, body)
+                return
+            send_photos(imgs, None)
+        except urllib.error.HTTPError as e:
+            if e.code != 400:
+                raise
+            print(f"post {i}: pictures skipped, HTTP {e.code} {e.fp.read()[:200] if e.fp else ''}")
             # fall through and send the text alone
     send("sendMessage", "text", body, disable_web_page_preview="true")
 
@@ -121,6 +152,8 @@ if __name__ == "__main__":
     last = int(state.read_text())
     for i in sorted(posts):
         if i > last:
-            photo, text = posts[i]
-            deliver(i, photo, text)
+            photos, text, ts = posts[i]
+            if time.time() - ts < 90:  # too fresh: an album may still be arriving, retry next run
+                break
+            deliver(i, photos, text)
             state.write_text(str(i))
